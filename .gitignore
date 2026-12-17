@@ -1,0 +1,30 @@
+# ---- 依赖 ----
+node_modules/
+.yarn/
+.pnpm-store/
+
+# ---- 构建产物 / 编译缓存（体积大头，绝不提交）----
+.target/
+src-tauri/target/
+build/
+dist/
+.tmp/
+.cargo/
+.vite/
+.cache/
+*.timestamp-*.mjs
+
+# ---- 环境变量与密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- 系统与编辑器 ----
+.DS_Store
+._*
+Thumbs.db
+*.log
+npm-debug.log*
+.idea/
+.vscode/
+*.swp
