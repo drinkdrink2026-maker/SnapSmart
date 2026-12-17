@@ -288,3 +288,46 @@ npm run dev                    # 仅前端（浏览器预览，?demo=1 载入演
 
 需要完整自检时，把 `~/Library/Application Support/com.snapsmart.app/selftest.flag`  
 内容写成 `1` 再启动应用，会自动跑一次区域截图并记录每一步；改回 `0` 即关闭。
+
+## 下载安装包
+
+安装包由 GitHub Actions 在三台机器上并行构建（macOS Apple Silicon / macOS Intel / Windows x64），
+每次推送 `v*` 标签自动出包：
+
+<https://github.com/drinkdrink2026-maker/SnapSmart/releases>
+
+| 你的电脑 | 下载文件 |
+| --- | --- |
+| Mac（M1 / M2 / M3 / M4 芯片） | `SnapSmart_x.y.z_aarch64.dmg` |
+| Mac（Intel 芯片） | `SnapSmart_x.y.z_x64.dmg` |
+| Windows 10 / 11 | `SnapSmart_x.y.z_x64-setup.exe`（推荐）或 `SnapSmart_x.y.z_x64_en-US.msi` |
+
+**安装包未做代码签名**，两个平台的系统都会拦一次：
+
+- macOS：提示「无法验证开发者」时，在「访达」里右键应用 → **打开** → 再点「打开」。不要双击。
+- Windows：出现蓝色 SmartScreen 提示时点「更多信息」→「仍要运行」。
+
+## Windows 端说明
+
+- **日志路径**：`%APPDATA%\com.snapsmart.app\app.log`（在资源管理器地址栏粘贴即可打开）。
+  抓取失败时会记录显示器几何、耗时和失败原因。
+- **截图后端**：与 macOS 共用 `xcap`，但 Windows 走 DXGI / WGC 路径。截图调用被放在独立的
+  工作线程里，并在该线程显式初始化 COM——这两点是 0.1.1 修复「点区域截图闪退」的核心。
+- **窗口截图**：个别受保护窗口（如部分游戏、UWP 应用）可能取不到画面，属系统限制。
+- **高 DPI**：浮层按物理像素铺满目标显示器，200% 缩放下选区与导出尺寸仍按物理像素计算。
+
+## 版本记录
+
+### 0.1.1 (2026-12-17)
+
+- 修复：Windows 上点击「区域截图」立即闪退。
+  - 移除 `profile.release` 的 `panic = "abort"`。此前截图后端任何一次 panic 都会让进程无提示退出。
+  - 截图执行搬到独立工作线程，并在该线程初始化 COM（`CoInitializeEx`），满足 DXGI/WGC 的线程要求。
+  - 用线程 `join()` 捕获 panic，转为界面上的错误提示，不再影响主进程。
+  - Windows 上浮层不再申请透明窗口。浮层本就把整张截图绘在画布上，透明无收益，却是 Windows 侧的崩溃高发点。
+- 新增 `LICENSE`（MIT）、`.gitattributes`、`.editorconfig`，统一换行符与缩进。
+
+### 0.1.0 (2026-12-17)
+
+- 首个公开版本：区域 / 窗口截图、套索 / 多边形 / AI 智能选区、标注、OCR、透明 PNG 导出、
+  历史记录、AI 助手面板、全局快捷键、中英双语。

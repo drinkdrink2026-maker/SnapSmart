@@ -1,6 +1,6 @@
 [package]
 name = "snapsmart"
-version = "0.1.0"
+version = "0.1.1"
 description = "SnapSmart - AI powered screenshot editor"
 authors = ["SnapSmart"]
 edition = "2021"
@@ -34,5 +34,8 @@ incremental = true
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# 注意：不要加 panic = "abort"。
+# 截图后端（xcap）在某些 Windows 显卡/DPI 组合下会 panic，
+# abort 会让整个进程无提示退出（用户看到的就是"闪退"）。
+# 保持 unwind，捕获线程的 join() 才能把 panic 转成正常错误提示。
 strip = true

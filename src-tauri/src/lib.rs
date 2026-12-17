@@ -205,7 +205,7 @@ fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), S
     std::thread::sleep(Duration::from_millis(170));
 
     let t0 = std::time::Instant::now();
-    let shot = match capture::capture_monitor(size.width, size.height, scale) {
+    let shot = match capture_on_worker(size.width, size.height, scale, None) {
         Ok(s) => s,
         Err(e) => {
             logf(app, &format!("region: capture FAILED: {e}"));
@@ -245,7 +245,9 @@ fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), S
     let overlay = match WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("SnapSmart Capture")
         .decorations(false)
-        .transparent(true)
+        // Windows 的透明窗口(WS_EX_LAYERED)与 WebView2 组合不稳；
+        // 而浮层本身已经把截图整张画在画布上，不需要窗口透明。
+        .transparent(!cfg!(target_os = "windows"))
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -294,6 +296,38 @@ fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), S
     Ok(())
 }
 
+/// 把一次截图放到独立工作线程里执行。
+///
+/// 两个原因：
+/// 1. Windows 上 xcap 需要在已初始化 COM 的线程里调用 DXGI/WGC；
+/// 2. xcap 内部有 `unwrap()`，某些显卡/多屏/高 DPI 组合下会 panic。
+///    独立线程 + `join()` 能把 panic 变成一条可上报的错误，
+///    而不是把整个进程带走（这正是「点区域截图就闪退」的根因）。
+fn capture_on_worker(
+    width: u32,
+    height: u32,
+    scale: f64,
+    window_index: Option<usize>,
+) -> Result<capture::Shot, String> {
+    let handle = std::thread::Builder::new()
+        .name("snap-capture".into())
+        .spawn(move || {
+            capture::init_capture_thread();
+            let r = match window_index {
+                Some(idx) => capture::capture_window(idx),
+                None => capture::capture_monitor(width, height, scale),
+            };
+            capture::shutdown_capture_thread();
+            r
+        })
+        .map_err(|e| format!("无法启动截图线程: {e}"))?;
+
+    match handle.join() {
+        Ok(r) => r,
+        Err(_) => Err("截图模块异常退出（已拦截，应用未受影响）".into()),
+    }
+}
+
 fn do_direct_capture(
     app: &AppHandle,
     mode: &str,
@@ -311,15 +345,10 @@ fn do_direct_capture(
     }
     std::thread::sleep(Duration::from_millis(170));
 
-    let result = match window_index {
-        Some(idx) => capture::capture_window(idx),
-        None => {
-            let (w, h, s) = monitor
-                .map(|m| (m.size().width, m.size().height, m.scale_factor()))
-                .unwrap_or((1920, 1080, 1.0));
-            capture::capture_monitor(w, h, s)
-        }
-    };
+    let (w, h, s) = monitor
+        .map(|m| (m.size().width, m.size().height, m.scale_factor()))
+        .unwrap_or((1920, 1080, 1.0));
+    let result = capture_on_worker(w, h, s, window_index);
 
     let _ = main.show();
     let _ = main.set_focus();

@@ -6,6 +6,38 @@ extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
+/// xcap 在 Windows 上走 DXGI/D3D11 与 WGC，这些 API 要求调用线程已初始化 COM。
+/// 截图一律放在独立工作线程里跑，这里给该线程补上 COM 初始化。
+/// 直接用 ole32 的 CoInitializeEx，避免为一行调用引入 windows crate 依赖。
+#[cfg(target_os = "windows")]
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *const std::ffi::c_void, co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+/// COINIT_MULTITHREADED
+#[cfg(target_os = "windows")]
+const COINIT_MULTITHREADED: u32 = 0x0;
+
+/// 在截图工作线程开头调用；非 Windows 平台是空实现。
+pub fn init_capture_thread() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        // S_OK(0) / S_FALSE(1) 表示成功或已初始化；RPC_E_CHANGED_MODE 说明该线程
+        // 已是 STA，这在全新线程上不会出现，忽略返回值即可。
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED);
+    }
+}
+
+/// 与 `init_capture_thread` 配对；非 Windows 平台是空实现。
+pub fn shutdown_capture_thread() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        CoUninitialize();
+    }
+}
+
 pub struct Shot {
     pub png: Vec<u8>,
     pub width: u32,
