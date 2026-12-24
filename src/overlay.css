@@ -233,6 +233,8 @@
 
 .ov-lens {
   position: absolute;
+  left: 0;
+  top: 0;
   width: 108px;
   height: 108px;
   border-radius: 50%;
@@ -241,6 +243,7 @@
   overflow: hidden;
   pointer-events: none;
   background: #111;
+  will-change: transform;
 }
 
 .ov-lens canvas {

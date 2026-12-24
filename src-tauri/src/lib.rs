@@ -5,11 +5,12 @@ mod history;
 mod settings;
 
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, WebviewUrl,
-    WebviewWindowBuilder,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -31,6 +32,27 @@ pub struct CapturePayload {
     pub blank: bool,
 }
 
+/// Lightweight metadata for the capture overlay — image pixels are transferred
+/// separately as raw binary bytes via `get_capture_image` (no base64 / JSON).
+#[derive(Serialize, Clone, Debug)]
+pub struct CaptureMeta {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub mode: String,
+    pub monitor: Rect,
+    pub blank: bool,
+    pub mime: String,
+}
+
+/// In-memory lossless capture kept only while the overlay is active.
+pub struct RawFrame {
+    pub meta: CaptureMeta,
+    pub rgba: Vec<u8>,
+    pub preview: Vec<u8>,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct ShotResult {
     pub data_url: String,
@@ -41,9 +63,14 @@ pub struct ShotResult {
 
 pub struct AppState {
     capture: Mutex<Option<CapturePayload>>,
+    raw_frame: Mutex<Option<Arc<RawFrame>>>,
     pending: Mutex<Option<String>>,
+    pending_png: Mutex<Option<Vec<u8>>>,
     settings: Mutex<settings::Settings>,
-    overlay_ready: Mutex<bool>,
+    overlay_ready: AtomicBool,
+    capture_seq: AtomicU64,
+    /// Non-zero while waiting for the overlay to paint & show for this capture id.
+    awaiting_show_id: AtomicU64,
     /// the combo that actually got registered, empty when none worked
     shortcut_active: Mutex<String>,
 }
@@ -52,9 +79,13 @@ impl AppState {
     fn new(s: settings::Settings) -> Self {
         Self {
             capture: Mutex::new(None),
+            raw_frame: Mutex::new(None),
             pending: Mutex::new(None),
+            pending_png: Mutex::new(None),
             settings: Mutex::new(s),
-            overlay_ready: Mutex::new(false),
+            overlay_ready: AtomicBool::new(false),
+            capture_seq: AtomicU64::new(0),
+            awaiting_show_id: AtomicU64::new(0),
             shortcut_active: Mutex::new(String::new()),
         }
     }
@@ -166,83 +197,18 @@ fn ensure_screen_permission(app: &AppHandle) -> Result<(), String> {
     Err("NEED_PERMISSION".into())
 }
 
-fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), String> {
-    let main = app.get_webview_window("main").ok_or("主窗口未就绪")?;
-    logf(app, &format!("region: start mode={mode} delay={delay_ms}ms"));
-
-    if let Err(e) = ensure_screen_permission(app) {
-        let _ = main.show();
-        let _ = main.set_focus();
-        return Err(e);
-    }
-    logf(app, "region: permission ok");
-
-    let monitor = main
-        .current_monitor()
-        .map_err(|e| e.to_string())?
-        .ok_or("未检测到显示器")?;
-    let pos = monitor.position();
-    let size = monitor.size();
-    let scale = monitor.scale_factor();
-    logf(
-        app,
-        &format!(
-            "region: monitor pos=({},{}) size={}x{} scale={}",
-            pos.x, pos.y, size.width, size.height, scale
-        ),
-    );
-
-    if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.close();
-    }
-
-    let _ = main.hide();
-
-    if delay_ms > 0 {
-        std::thread::sleep(Duration::from_millis(delay_ms));
-    }
-    // Give the compositor a moment to actually remove our window from the frame.
-    std::thread::sleep(Duration::from_millis(170));
-
-    let t0 = std::time::Instant::now();
-    let shot = match capture_on_worker(size.width, size.height, scale, None) {
-        Ok(s) => s,
-        Err(e) => {
-            logf(app, &format!("region: capture FAILED: {e}"));
-            let _ = main.show();
-            let _ = main.set_focus();
-            return Err(e);
-        }
-    };
-    logf(
-        app,
-        &format!(
-            "region: captured {}x{} in {}ms blank={}",
-            shot.width,
-            shot.height,
-            t0.elapsed().as_millis(),
-            shot.blank
-        ),
-    );
-
-    let payload = CapturePayload {
-        data_url: history::encode_data_url(&shot.png, "image/png"),
-        width: shot.width,
-        height: shot.height,
-        scale,
-        mode: mode.to_string(),
-        monitor: Rect {
-            x: pos.x,
-            y: pos.y,
-            w: size.width,
-            h: size.height,
-        },
-        blank: shot.blank,
-    };
-    *app.state::<AppState>().capture.lock().unwrap() = Some(payload);
-    *app.state::<AppState>().overlay_ready.lock().unwrap() = false;
-
-    let overlay = match WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+/// Create the hidden overlay webview window (used both for startup pre-warming
+/// and lazy creation if the window was closed).
+fn build_overlay_window(
+    app: &AppHandle,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    scale: f64,
+) -> Result<tauri::WebviewWindow, String> {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
         .title("SnapSmart Capture")
         .decorations(false)
         // Windows 的透明窗口(WS_EX_LAYERED)与 WebView2 组合不稳；
@@ -253,40 +219,165 @@ fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), S
         .resizable(false)
         .shadow(false)
         .visible(false)
-        .position(pos.x as f64 / scale, pos.y as f64 / scale)
-        .inner_size(size.width as f64 / scale, size.height as f64 / scale)
+        .position(x as f64 / scale, y as f64 / scale)
+        .inner_size(w as f64 / scale, h as f64 / scale)
         .build()
-    {
-        Ok(w) => w,
+        .map_err(|e| format!("打开选区窗口失败: {e}"))
+}
+
+fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("主窗口未就绪")?;
+    let t_start = std::time::Instant::now();
+    logf(app, &format!("region: start mode={mode} delay={delay_ms}ms"));
+
+    if let Err(e) = ensure_screen_permission(app) {
+        let _ = main.show();
+        let _ = main.set_focus();
+        return Err(e);
+    }
+
+    let monitor = main
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or("未检测到显示器")?;
+    let pos = monitor.position();
+    let size = monitor.size();
+    let scale = monitor.scale_factor();
+
+    let state = app.state::<AppState>();
+    let cap_id = state.capture_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // Make sure neither main nor a previously visible overlay leaks into the frame.
+    let mut need_hide_wait = false;
+    if let Some(ov) = app.get_webview_window("overlay") {
+        if ov.is_visible().unwrap_or(false) {
+            let _ = ov.hide();
+            need_hide_wait = true;
+        }
+    }
+    if main.is_visible().unwrap_or(true) {
+        let _ = main.hide();
+        need_hide_wait = true;
+    }
+
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    } else if need_hide_wait {
+        // Give the compositor just enough time (~75ms) to pull our window off screen.
+        std::thread::sleep(Duration::from_millis(75));
+    }
+
+    let t_cap = std::time::Instant::now();
+    let raw = match capture_on_worker_raw(size.width, size.height, scale) {
+        Ok(s) => s,
         Err(e) => {
-            logf(app, &format!("region: overlay build FAILED: {e}"));
+            logf(app, &format!("region: capture FAILED: {e}"));
             let _ = main.show();
-            return Err(format!("打开选区窗口失败: {e}"));
+            let _ = main.set_focus();
+            return Err(e);
         }
     };
-    logf(app, "region: overlay window created");
+    let cap_ms = t_cap.elapsed().as_millis();
+
+    let t_enc = std::time::Instant::now();
+    let (preview, mime) = match capture::encode_overlay_preview(&raw.rgba, raw.width, raw.height) {
+        Ok(v) => v,
+        Err(e) => {
+            logf(app, &format!("region: preview encode FAILED: {e}"));
+            let _ = main.show();
+            let _ = main.set_focus();
+            return Err(e);
+        }
+    };
+    let enc_ms = t_enc.elapsed().as_millis();
+
+    logf(
+        app,
+        &format!(
+            "region: captured {}x{} cap={}ms preview({})={}ms blank={}",
+            raw.width, raw.height, cap_ms, mime, enc_ms, raw.blank
+        ),
+    );
+
+    let meta = CaptureMeta {
+        id: cap_id,
+        width: raw.width,
+        height: raw.height,
+        scale,
+        mode: mode.to_string(),
+        monitor: Rect {
+            x: pos.x,
+            y: pos.y,
+            w: size.width,
+            h: size.height,
+        },
+        blank: raw.blank,
+        mime: mime.to_string(),
+    };
+
+    let frame = Arc::new(RawFrame {
+        meta: meta.clone(),
+        rgba: raw.rgba,
+        preview,
+    });
+    *state.raw_frame.lock().unwrap() = Some(frame);
+    state.awaiting_show_id.store(cap_id, Ordering::SeqCst);
+
+    // Reuse the pre-warmed overlay window when available; build lazily otherwise.
+    let (overlay, was_warm) = match app.get_webview_window("overlay") {
+        Some(w) => (w, state.overlay_ready.load(Ordering::SeqCst)),
+        None => {
+            state.overlay_ready.store(false, Ordering::SeqCst);
+            match build_overlay_window(app, pos.x, pos.y, size.width, size.height, scale) {
+                Ok(w) => (w, false),
+                Err(e) => {
+                    logf(app, &format!("region: overlay build FAILED: {e}"));
+                    state.awaiting_show_id.store(0, Ordering::SeqCst);
+                    let _ = main.show();
+                    return Err(e);
+                }
+            }
+        }
+    };
 
     // Explicit physical geometry (unambiguous across DPI scaling).
     let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(pos.x, pos.y)));
     let _ = overlay.set_size(Size::Physical(PhysicalSize::new(size.width, size.height)));
-    let _ = overlay.show();
-    let _ = overlay.set_focus();
-    logf(app, "region: overlay shown");
 
-    // Watchdog: if the overlay webview never reports in, do not leave the user
-    // staring at a frozen (invisible) window — bail out and restore the editor.
+    // Push the tiny metadata event to the overlay; once it decodes the binary
+    // frame and paints a frame, it calls `show_overlay(cap_id)` so there is no
+    // black-screen flash.
+    let _ = overlay.emit("overlay://update", &meta);
+
+    logf(
+        app,
+        &format!(
+            "region: dispatched id={} warm={} total={}ms",
+            cap_id,
+            was_warm,
+            t_start.elapsed().as_millis()
+        ),
+    );
+
+    // Watchdog: if the overlay never paints & shows for this capture id within
+    // 3s, abort and restore the main window instead of leaving the user stuck.
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(3000));
-        let ready = *handle.state::<AppState>().overlay_ready.lock().unwrap();
-        if ready {
-            logf(&handle, "region: overlay webview ready");
+        let st = handle.state::<AppState>();
+        if st.awaiting_show_id.load(Ordering::SeqCst) != cap_id {
             return;
         }
-        logf(&handle, "region: OVERLAY NEVER READY -> aborting, restoring main window");
+        st.awaiting_show_id.store(0, Ordering::SeqCst);
+        *st.raw_frame.lock().unwrap() = None;
+        logf(
+            &handle,
+            &format!("region: OVERLAY NEVER SHOWN id={cap_id} -> aborting, restoring main window"),
+        );
         if let Some(w) = handle.get_webview_window("overlay") {
             let _ = w.close();
         }
+        st.overlay_ready.store(false, Ordering::SeqCst);
         if let Some(m) = handle.get_webview_window("main") {
             let _ = m.show();
             let _ = m.set_focus();
@@ -294,6 +385,28 @@ fn do_region_capture(app: &AppHandle, mode: &str, delay_ms: u64) -> Result<(), S
         let _ = handle.emit("capture://failed", "overlay-not-ready");
     });
     Ok(())
+}
+
+/// 把一次原始 RGBA 截图放到独立工作线程里执行（兼容 Windows COM 初始化及 panic 隔离）。
+fn capture_on_worker_raw(
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> Result<capture::RawCapture, String> {
+    let handle = std::thread::Builder::new()
+        .name("snap-capture".into())
+        .spawn(move || {
+            capture::init_capture_thread();
+            let r = capture::capture_monitor_raw(width, height, scale);
+            capture::shutdown_capture_thread();
+            r
+        })
+        .map_err(|e| format!("无法启动截图线程: {e}"))?;
+
+    match handle.join() {
+        Ok(r) => r,
+        Err(_) => Err("截图模块异常退出（已拦截，应用未受影响）".into()),
+    }
 }
 
 /// 把一次截图放到独立工作线程里执行。
@@ -339,11 +452,15 @@ fn do_direct_capture(
     ensure_screen_permission(app)?;
 
     let monitor = main.current_monitor().map_err(|e| e.to_string())?;
-    let _ = main.hide();
+    let was_visible = main.is_visible().unwrap_or(true);
+    if was_visible {
+        let _ = main.hide();
+    }
     if delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(delay_ms));
+    } else if was_visible {
+        std::thread::sleep(Duration::from_millis(75));
     }
-    std::thread::sleep(Duration::from_millis(170));
 
     let (w, h, s) = monitor
         .map(|m| (m.size().width, m.size().height, m.scale_factor()))
@@ -363,42 +480,194 @@ fn do_direct_capture(
     })
 }
 
-#[tauri::command]
-fn start_capture(app: AppHandle, mode: String, delay_ms: u64) -> Result<(), String> {
-    do_region_capture(&app, &mode, delay_ms)
+fn hide_overlay_for_reuse(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+        let _ = w.emit("overlay://clear", ());
+    }
 }
 
 #[tauri::command]
-fn capture_direct(
+async fn start_capture(app: AppHandle, mode: String, delay_ms: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || do_region_capture(&app, &mode, delay_ms))
+        .await
+        .map_err(|e| format!("截图任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn capture_direct(
     app: AppHandle,
     mode: String,
     delay_ms: u64,
     window_index: Option<usize>,
 ) -> Result<ShotResult, String> {
-    do_direct_capture(&app, &mode, delay_ms, window_index)
+    tauri::async_runtime::spawn_blocking(move || {
+        do_direct_capture(&app, &mode, delay_ms, window_index)
+    })
+    .await
+    .map_err(|e| format!("截图任务异常: {e}"))?
 }
 
 #[tauri::command]
 fn get_capture(state: State<AppState>) -> Option<CapturePayload> {
-    state.capture.lock().unwrap().clone()
+    if let Some(p) = state.capture.lock().unwrap().clone() {
+        return Some(p);
+    }
+    // Compatibility fallback if anything still asks for a data_url payload.
+    let frame = state.raw_frame.lock().unwrap().clone()?;
+    Some(CapturePayload {
+        data_url: history::encode_data_url(&frame.preview, &frame.meta.mime),
+        width: frame.meta.width,
+        height: frame.meta.height,
+        scale: frame.meta.scale,
+        mode: frame.meta.mode.clone(),
+        monitor: frame.meta.monitor.clone(),
+        blank: frame.meta.blank,
+    })
 }
 
 #[tauri::command]
-fn complete_capture(
+fn get_capture_meta(state: State<AppState>) -> Option<CaptureMeta> {
+    state
+        .raw_frame
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|f| f.meta.clone())
+}
+
+#[tauri::command]
+fn get_capture_image(state: State<AppState>) -> Result<tauri::ipc::Response, String> {
+    let frame = state
+        .raw_frame
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("当前没有待显示的截图")?;
+    Ok(tauri::ipc::Response::new(frame.preview.clone()))
+}
+
+#[tauri::command]
+fn show_overlay(app: AppHandle, state: State<AppState>, id: u64) {
+    let awaiting = state.awaiting_show_id.load(Ordering::SeqCst);
+    if awaiting != id && awaiting != 0 {
+        return;
+    }
+    state.awaiting_show_id.store(0, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        logf(&app, &format!("region: overlay shown (painted) id={id}"));
+    }
+}
+
+/// Fast path for rectangular selections: crop directly from the lossless
+/// in-memory RGBA buffer in Rust, skipping JS canvas PNG encoding & base64.
+#[tauri::command]
+async fn complete_rect_capture(
     app: AppHandle,
-    state: State<AppState>,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    mode: String,
+) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    {
+        let st = app.state::<AppState>();
+        st.awaiting_show_id.store(0, Ordering::SeqCst);
+    }
+    // Hide overlay and surface editor immediately for instant perceived response.
+    hide_overlay_for_reuse(&app);
+    if let Some(m) = app.get_webview_window("main") {
+        let _ = m.show();
+        let _ = m.set_focus();
+    }
+
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let st = app_for_task.state::<AppState>();
+        let frame = st
+            .raw_frame
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or("截图缓冲已失效")?;
+        let auto_copy = st.settings.lock().unwrap().auto_copy;
+
+        let (cropped_rgba, cw, ch) =
+            capture::crop_rgba(&frame.rgba, frame.meta.width, frame.meta.height, x, y, w, h)?;
+
+        if auto_copy {
+            let rgba_for_cb = cropped_rgba.clone();
+            std::thread::spawn(move || {
+                let _ = clipboard::copy_rgba(cw as usize, ch as usize, rgba_for_cb);
+            });
+        }
+
+        let png = capture::encode_png_fast(&cropped_rgba, cw, ch)?;
+        *st.pending_png.lock().unwrap() = Some(png.clone());
+
+        logf(
+            &app_for_task,
+            &format!(
+                "complete_rect_capture {}x{} mode={} in {}ms png={}B",
+                cw,
+                ch,
+                mode,
+                t0.elapsed().as_millis(),
+                png.len()
+            ),
+        );
+
+        let meta = serde_json::json!({
+            "width": cw,
+            "height": ch,
+            "mode": mode,
+            "binary": true,
+            "auto_copied": auto_copy,
+            "history_handled": true,
+        });
+        let _ = app_for_task.emit("capture://ready", meta);
+
+        // Save history & thumbnail on a detached background thread so the editor
+        // never waits for disk I/O.
+        let app_hist = app_for_task.clone();
+        let mode_hist = mode.clone();
+        std::thread::spawn(move || {
+            let thumb_url = capture::make_thumb_png(&cropped_rgba, cw, ch, 280)
+                .map(|b| history::encode_data_url(&b, "image/png"))
+                .unwrap_or_default();
+            if let Ok(item) =
+                history::add(&app_hist, &png, &thumb_url, cw, ch, &mode_hist, "capture")
+            {
+                let _ = app_hist.emit("history://added", &item);
+            }
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("裁剪任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn complete_capture(
+    app: AppHandle,
     data_url: String,
     width: u32,
     height: u32,
     mode: String,
 ) -> Result<(), String> {
-    *state.pending.lock().unwrap() = Some(data_url);
+    {
+        let st = app.state::<AppState>();
+        st.awaiting_show_id.store(0, Ordering::SeqCst);
+        *st.raw_frame.lock().unwrap() = None;
+        *st.pending.lock().unwrap() = Some(data_url);
+    }
     logf(&app, &format!("complete_capture {}x{} mode={mode}", width, height));
     let meta = serde_json::json!({ "width": width, "height": height, "mode": mode });
     let _ = app.emit("capture://ready", meta);
-    if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.close();
-    }
+    hide_overlay_for_reuse(&app);
     if let Some(m) = app.get_webview_window("main") {
         let _ = m.show();
         let _ = m.set_focus();
@@ -412,11 +681,22 @@ fn take_pending_capture(state: State<AppState>) -> Option<String> {
 }
 
 #[tauri::command]
-fn cancel_capture(app: AppHandle) -> Result<(), String> {
+fn take_pending_capture_bytes(state: State<AppState>) -> Result<tauri::ipc::Response, String> {
+    let bytes = state
+        .pending_png
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or("没有待读取的截图数据")?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn cancel_capture(app: AppHandle, state: State<AppState>) -> Result<(), String> {
     logf(&app, "cancel_capture");
-    if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.close();
-    }
+    state.awaiting_show_id.store(0, Ordering::SeqCst);
+    *state.raw_frame.lock().unwrap() = None;
+    hide_overlay_for_reuse(&app);
     if let Some(m) = app.get_webview_window("main") {
         let _ = m.show();
         let _ = m.set_focus();
@@ -431,7 +711,7 @@ fn log_msg(app: AppHandle, msg: String) {
 
 #[tauri::command]
 fn overlay_ready(state: State<AppState>) {
-    *state.overlay_ready.lock().unwrap() = true;
+    state.overlay_ready.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -442,18 +722,26 @@ fn screen_permission() -> bool {
 // ---------------------------------------------------------------- misc actions
 
 #[tauri::command]
-fn copy_image(data_url: String) -> Result<(), String> {
-    let bytes = history::decode_data_url(&data_url)?;
-    clipboard::copy_png(&bytes)
+async fn copy_image(data_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = history::decode_data_url(&data_url)?;
+        clipboard::copy_png(&bytes)
+    })
+    .await
+    .map_err(|e| format!("复制任务异常: {e}"))?
 }
 
 #[tauri::command]
-fn save_png_file(path: String, data_url: String) -> Result<(), String> {
-    let bytes = history::decode_data_url(&data_url)?;
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&path, bytes).map_err(|e| format!("写入文件失败: {e}"))
+async fn save_png_file(path: String, data_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = history::decode_data_url(&data_url)?;
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("写入文件失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("保存任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -476,14 +764,16 @@ fn open_screen_settings() {
 }
 
 #[tauri::command]
-fn list_windows() -> Vec<capture::WinInfo> {
-    capture::list_windows()
+async fn list_windows() -> Vec<capture::WinInfo> {
+    tauri::async_runtime::spawn_blocking(capture::list_windows)
+        .await
+        .unwrap_or_default()
 }
 
 // ------------------------------------------------------------------- history
 
 #[tauri::command]
-fn save_history(
+async fn save_history(
     app: AppHandle,
     data_url: String,
     thumb: String,
@@ -492,8 +782,12 @@ fn save_history(
     mode: String,
     source: String,
 ) -> Result<history::HistoryItem, String> {
-    let bytes = history::decode_data_url(&data_url)?;
-    history::add(&app, &bytes, &thumb, width, height, &mode, &source)
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = history::decode_data_url(&data_url)?;
+        history::add(&app, &bytes, &thumb, width, height, &mode, &source)
+    })
+    .await
+    .map_err(|e| format!("历史保存异常: {e}"))?
 }
 
 #[tauri::command]
@@ -502,8 +796,10 @@ fn list_history(app: AppHandle) -> Vec<history::HistoryItem> {
 }
 
 #[tauri::command]
-fn read_history(app: AppHandle, id: String) -> Result<String, String> {
-    history::read(&app, &id)
+async fn read_history(app: AppHandle, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || history::read(&app, &id))
+        .await
+        .map_err(|e| format!("历史读取异常: {e}"))?
 }
 
 #[tauri::command]
@@ -544,9 +840,16 @@ fn set_settings(app: AppHandle, state: State<AppState>, value: settings::Setting
 }
 
 #[tauri::command]
-fn llm_chat(state: State<AppState>, messages: Vec<ai::ChatMessage>) -> Result<String, String> {
+async fn llm_chat(
+    state: State<'_, AppState>,
+    messages: Vec<ai::ChatMessage>,
+) -> Result<String, String> {
     let s = state.settings.lock().unwrap().clone();
-    ai::chat(&s.llm_base_url, &s.llm_api_key, &s.llm_model, messages)
+    tauri::async_runtime::spawn_blocking(move || {
+        ai::chat(&s.llm_base_url, &s.llm_api_key, &s.llm_model, messages)
+    })
+    .await
+    .map_err(|e| format!("AI 请求异常: {e}"))?
 }
 
 #[tauri::command]
@@ -641,6 +944,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = event {
+                    if let Some(ov) = window.app_handle().get_webview_window("overlay") {
+                        let _ = ov.destroy();
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let s = settings::load(&handle);
@@ -680,6 +992,35 @@ pub fn run() {
                         ),
                     );
                 }
+            }
+
+            // Pre-warm a hidden overlay WebView shortly after boot so the first
+            // region capture does not pay the cold WebView creation cost.
+            {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(600));
+                    if h.get_webview_window("overlay").is_some() {
+                        return;
+                    }
+                    let (x, y, w, hh, scale) = h
+                        .get_webview_window("main")
+                        .and_then(|m| m.current_monitor().ok().flatten())
+                        .map(|m| {
+                            (
+                                m.position().x,
+                                m.position().y,
+                                m.size().width,
+                                m.size().height,
+                                m.scale_factor(),
+                            )
+                        })
+                        .unwrap_or((0, 0, 1920, 1080, 1.0));
+                    match build_overlay_window(&h, x, y, w, hh, scale) {
+                        Ok(_) => logf(&h, "overlay: pre-warmed hidden webview"),
+                        Err(e) => logf(&h, &format!("overlay: pre-warm skipped: {e}")),
+                    }
+                });
             }
 
             // Diagnostic self-test: create the flag file, restart the app, and the
@@ -733,8 +1074,13 @@ pub fn run() {
             start_capture,
             capture_direct,
             get_capture,
+            get_capture_meta,
+            get_capture_image,
+            show_overlay,
+            complete_rect_capture,
             complete_capture,
             take_pending_capture,
+            take_pending_capture_bytes,
             cancel_capture,
             log_msg,
             overlay_ready,

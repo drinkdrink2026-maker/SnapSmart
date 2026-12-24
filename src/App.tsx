@@ -40,6 +40,7 @@ import {
   logMsg,
   onCaptureFailed,
   onCaptureReady,
+  onHistoryAdded,
   onPermissionDenied,
   onPermissionGranted,
   onPermissionNeeded,
@@ -51,6 +52,7 @@ import {
   setSettings,
   startCapture,
   takePendingCapture,
+  takePendingCaptureBytes,
 } from "./lib/tauri";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 
@@ -62,6 +64,8 @@ export default function App() {
   const [color, setColor] = useState("#2f6bff");
   const [stroke, setStroke] = useState(2);
   const [shot, setShot] = useState<Shot | null>(null);
+  const [shotUndo, setShotUndo] = useState<Shot[]>([]);
+  const [shotRedo, setShotRedo] = useState<Shot[]>([]);
   const [hist, setHist] = useState({ canUndo: false, canRedo: false });
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [settings, setSettingsState] = useState<Settings>({
@@ -98,33 +102,93 @@ export default function App() {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
   }, [lang]);
 
-  const adoptShot = useCallback(
-    async (dataUrl: string, shotMode: string, source = "capture") => {
-      const canvas = await dataUrlToCanvas(dataUrl);
+  const adoptShotFast = useCallback(
+    (
+      url: string,
+      width: number,
+      height: number,
+      shotMode: string,
+      opts?: { autoCopied?: boolean; historyHandled?: boolean; source?: string }
+    ) => {
       const id = uid();
-      setShot({ id, dataUrl, width: canvas.width, height: canvas.height, mode: shotMode });
+      setShotUndo([]);
+      setShotRedo([]);
+      setShot({ id, dataUrl: url, width, height, mode: shotMode });
       setQuickOpen(true);
       setView("home");
       setTool("select");
       setColor("#2f6bff");
       setStroke(2);
 
-      if (settings.auto_copy) {
-        await copyImage(dataUrl).catch(() => {});
+      // Run clipboard & history I/O asynchronously in the background so the
+      // editor displays the new screenshot immediately without stalling.
+      if (!opts?.autoCopied && settings.auto_copy && url.startsWith("data:")) {
+        void copyImage(url).catch(() => {});
       }
-      const thumb = makeThumb(canvas, 280);
-      const item = await saveHistory({
-        dataUrl,
-        thumb,
-        width: canvas.width,
-        height: canvas.height,
-        mode: shotMode,
-        source,
-      }).catch(() => null);
-      if (item) setHistory((prev) => [item, ...prev].slice(0, 200));
+      if (!opts?.historyHandled && url.startsWith("data:")) {
+        void dataUrlToCanvas(url)
+          .then((canvas) => {
+            const thumb = makeThumb(canvas, 280);
+            return saveHistory({
+              dataUrl: url,
+              thumb,
+              width: canvas.width,
+              height: canvas.height,
+              mode: shotMode,
+              source: opts?.source ?? "capture",
+            });
+          })
+          .then((item) => {
+            if (item) setHistory((prev) => [item, ...prev].slice(0, 200));
+          })
+          .catch(() => {});
+      }
     },
     [settings.auto_copy]
   );
+
+  const adoptShot = useCallback(
+    async (dataUrl: string, shotMode: string, source = "capture") => {
+      const canvas = await dataUrlToCanvas(dataUrl);
+      adoptShotFast(dataUrl, canvas.width, canvas.height, shotMode, { source });
+    },
+    [adoptShotFast]
+  );
+
+  const replaceShotWithUndo = useCallback((url: string, w: number, h: number) => {
+    setShot((prev) => {
+      if (!prev) return prev;
+      setShotUndo((u) => [...u.slice(-9), prev]);
+      setShotRedo([]);
+      return { ...prev, dataUrl: url, width: w, height: h };
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (hist.canUndo) {
+      editorRef.current?.undo();
+      return;
+    }
+    if (shotUndo.length && shot) {
+      const prev = shotUndo[shotUndo.length - 1];
+      setShotUndo((u) => u.slice(0, -1));
+      setShotRedo((r) => [...r, shot]);
+      setShot(prev);
+    }
+  }, [hist.canUndo, shotUndo, shot]);
+
+  const handleRedo = useCallback(() => {
+    if (hist.canRedo) {
+      editorRef.current?.redo();
+      return;
+    }
+    if (shotRedo.length && shot) {
+      const next = shotRedo[shotRedo.length - 1];
+      setShotRedo((r) => r.slice(0, -1));
+      setShotUndo((u) => [...u, shot]);
+      setShot(next);
+    }
+  }, [hist.canRedo, shotRedo, shot]);
 
   /* ------------------------------------------------------------ bootstrap */
   useEffect(() => {
@@ -154,15 +218,34 @@ export default function App() {
   useEffect(() => {
     let dispose: (() => void) | undefined;
     let disposeFail: (() => void) | undefined;
+    let disposeHist: (() => void) | undefined;
     let disposeNeed: (() => void) | undefined;
     let disposeGranted: (() => void) | undefined;
     let disposeDenied: (() => void) | undefined;
-    onCaptureReady(async () => {
+    onCaptureReady(async (meta) => {
+      if (meta?.binary) {
+        try {
+          const buf = await takePendingCaptureBytes();
+          if (!buf || !buf.byteLength) return;
+          const url = URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+          logMsg(`capture ready (binary), bytes=${buf.byteLength}`);
+          adoptShotFast(url, meta.width, meta.height, meta.mode || "region", {
+            autoCopied: !!meta.auto_copied,
+            historyHandled: !!meta.history_handled,
+          });
+          return;
+        } catch (e) {
+          logMsg(`capture ready binary read failed: ${String(e)}`);
+        }
+      }
       const data = await takePendingCapture();
       logMsg(`capture ready, bytes=${data ? data.length : 0}`);
       if (!data) return;
-      await adoptShot(data, "region");
+      await adoptShot(data, meta?.mode || "region");
     }).then((un) => (dispose = un));
+    onHistoryAdded((item) => {
+      if (item) setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)].slice(0, 200));
+    }).then((un) => (disposeHist = un));
     onCaptureFailed((reason) => {
       push(t("app.captureFailed", { reason }), "err");
       setBusy(false);
@@ -188,11 +271,12 @@ export default function App() {
     return () => {
       dispose?.();
       disposeFail?.();
+      disposeHist?.();
       disposeNeed?.();
       disposeGranted?.();
       disposeDenied?.();
     };
-  }, [settings.auto_copy, t]);
+  }, [adoptShot, adoptShotFast, t]);
 
   const handleErr = (e: any) => {
     const msg = typeof e === "string" ? e : e?.message || String(e);
@@ -457,10 +541,10 @@ export default function App() {
             onCapture={doCapture}
             tool={tool}
             setTool={setTool}
-            onUndo={() => editorRef.current?.undo()}
-            onRedo={() => editorRef.current?.redo()}
-            canUndo={hist.canUndo}
-            canRedo={hist.canRedo}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            canUndo={hist.canUndo || shotUndo.length > 0}
+            canRedo={hist.canRedo || shotRedo.length > 0}
             onCopy={doCopy}
             onExport={doExport}
             hasShot={!!shot}
@@ -486,9 +570,9 @@ export default function App() {
                     feather: settings.smart_feather,
                   }}
                   onHistory={(a, b) => setHist({ canUndo: a, canRedo: b })}
-                  onShotChange={(url, w, h) =>
-                    setShot((s) => (s ? { ...s, dataUrl: url, width: w, height: h } : s))
-                  }
+                  onShotChange={replaceShotWithUndo}
+                  onUndoShot={handleUndo}
+                  onRedoShot={handleRedo}
                   onToast={push}
                   onDone={doDone}
                 />
@@ -500,9 +584,7 @@ export default function App() {
                 getCanvas={() => editorRef.current?.exportCanvas() || null}
                 settings={settings}
                 onToast={push}
-                onReplaceShot={(url, w, h) =>
-                  setShot((s) => (s ? { ...s, dataUrl: url, width: w, height: h } : s))
-                }
+                onReplaceShot={replaceShotWithUndo}
                 history={history}
                 onEditHistory={openHistory}
                 onCopyHistory={copyHistory}

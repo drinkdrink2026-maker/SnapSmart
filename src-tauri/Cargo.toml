@@ -1,6 +1,6 @@
 [package]
 name = "snapsmart"
-version = "0.1.1"
+version = "0.1.2"
 description = "SnapSmart - AI powered screenshot editor"
 authors = ["SnapSmart"]
 edition = "2021"

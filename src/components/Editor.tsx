@@ -69,6 +69,8 @@ const Editor = forwardRef<
     setStroke: (w: number) => void;
     onHistory: (canUndo: boolean, canRedo: boolean) => void;
     onShotChange: (dataUrl: string, w: number, h: number) => void;
+    onUndoShot?: () => void;
+    onRedoShot?: () => void;
     onToast: (msg: string, kind?: "info" | "ok" | "err") => void;
     onDone: () => void;
     smart: SmartOptionsProp;
@@ -329,8 +331,16 @@ const Editor = forwardRef<
       const meta = e.metaKey || e.ctrlKey;
       if (meta && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
+        if (e.shiftKey) {
+          if (redoStack.length) redo();
+          else props.onRedoShot?.();
+        } else {
+          if (annos.length) undo();
+          else {
+            setFrame({ x: 0, y: 0, w: shot.width, h: shot.height });
+            props.onUndoShot?.();
+          }
+        }
         return;
       }
       if (e.key === "Escape") {
@@ -352,7 +362,7 @@ const Editor = forwardRef<
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [undo, redo, setTool]);
+  }, [undo, redo, setTool, annos.length, redoStack.length, props.onUndoShot, props.onRedoShot, shot.width, shot.height]);
 
   const commitText = () => {
     if (textEdit && textEdit.value.trim()) {

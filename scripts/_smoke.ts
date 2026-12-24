@@ -148,6 +148,57 @@ function disc(px: Uint8ClampedArray, w: number, cx: number, cy: number, r: numbe
   }
 }
 
+/** Separable 3-pass box blur (approximates Gaussian blur of given sigma) on RGBA pixels. */
+function blurRgba(px: Uint8ClampedArray, w: number, h: number, radius: number) {
+  const tmp = new Uint8ClampedArray(px.length);
+  for (let pass = 0; pass < 3; pass++) {
+    // horizontal
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r = 0, g = 0, b = 0, cnt = 0;
+        for (let dx = -radius; dx <= radius; dx++) {
+          const xx = Math.max(0, Math.min(w - 1, x + dx));
+          const i = (y * w + xx) * 4;
+          r += px[i]; g += px[i + 1]; b += px[i + 2]; cnt++;
+        }
+        const di = (y * w + x) * 4;
+        tmp[di] = Math.round(r / cnt);
+        tmp[di + 1] = Math.round(g / cnt);
+        tmp[di + 2] = Math.round(b / cnt);
+        tmp[di + 3] = 255;
+      }
+    }
+    // vertical
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let r = 0, g = 0, b = 0, cnt = 0;
+        for (let dy = -radius; dy <= radius; dy++) {
+          const yy = Math.max(0, Math.min(h - 1, y + dy));
+          const i = (yy * w + x) * 4;
+          r += tmp[i]; g += tmp[i + 1]; b += tmp[i + 2]; cnt++;
+        }
+        const di = (y * w + x) * 4;
+        px[di] = Math.round(r / cnt);
+        px[di + 1] = Math.round(g / cnt);
+        px[di + 2] = Math.round(b / cnt);
+        px[di + 3] = 255;
+      }
+    }
+  }
+}
+
+/** Intersection over Union against a ground-truth binary mask. */
+function maskIoU(alpha: Uint8ClampedArray, gt: Uint8Array): number {
+  let inter = 0, union = 0;
+  for (let i = 0; i < gt.length; i++) {
+    const pred = alpha[i] >= 128 ? 1 : 0;
+    const g = gt[i];
+    if (pred && g) inter++;
+    if (pred || g) union++;
+  }
+  return union ? inter / union : 0;
+}
+
 function makeCanvas(w: number, h: number): any {
   const c = new FakeCanvas();
   c.width = w;
@@ -564,6 +615,287 @@ async function main() {
     else {
       failed++;
       console.log(`✗ 一键去背景 coverage=${res.coverage.toFixed(3)} 期望约 ${expected.toFixed(3)} center=${res.alpha[100 * 300 + 150]}`);
+    }
+  }
+
+  // ------------------------------------------------ blurry & difficult cases
+  // 1) Heavily blurred boundary (bokeh / out-of-focus subject, blur radius ~6px)
+  {
+    const W = 400;
+    const H = 300;
+    const src = makeCanvas(W, H);
+    for (let i = 0; i < W * H; i++) {
+      src.pixels[i * 4] = 228;
+      src.pixels[i * 4 + 1] = 232;
+      src.pixels[i * 4 + 2] = 238;
+      src.pixels[i * 4 + 3] = 255;
+    }
+    const gt = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if ((x - 200) ** 2 + (y - 150) ** 2 <= 75 * 75) {
+          gt[y * W + x] = 1;
+          const i = (y * W + x) * 4;
+          src.pixels[i] = 75;
+          src.pixels[i + 1] = 115;
+          src.pixels[i + 2] = 165;
+        }
+      }
+    }
+    blurRgba(src.pixels, W, H, 6);
+    const t0 = Date.now();
+    const res = segmentFromSeed(src, { x: 200, y: 150 }, { tolerance: 34, edgeSensitivity: 55 });
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const edgeMid = res.alpha[150 * W + 275]; // right on blurred perimeter
+    const bgCorner = res.alpha[10 * W + 10];
+    const center = res.alpha[150 * W + 200];
+    const ok = iou >= 0.90 && center > 240 && bgCorner < 15 && edgeMid > 30 && edgeMid < 235;
+    if (ok) {
+      console.log(`✓ 重度模糊边界主体 (${ms}ms) IoU=${iou.toFixed(3)} edgeAlpha=${edgeMid}`);
+    } else {
+      failed++;
+      console.log(`✗ 重度模糊边界主体 IoU=${iou.toFixed(3)} center=${center} edgeAlpha=${edgeMid} bg=${bgCorner}`);
+    }
+  }
+
+  // 2) Low-contrast blurry subject (~10 Lab contrast + Gaussian blur r=5)
+  {
+    const W = 400;
+    const H = 300;
+    const src = makeCanvas(W, H);
+    for (let i = 0; i < W * H; i++) {
+      src.pixels[i * 4] = 222;
+      src.pixels[i * 4 + 1] = 224;
+      src.pixels[i * 4 + 2] = 228;
+      src.pixels[i * 4 + 3] = 255;
+    }
+    const gt = new Uint8Array(W * H);
+    for (let y = 75; y < 225; y++) {
+      for (let x = 125; x < 275; x++) {
+        gt[y * W + x] = 1;
+        const i = (y * W + x) * 4;
+        src.pixels[i] = 194;
+        src.pixels[i + 1] = 188;
+        src.pixels[i + 2] = 178;
+      }
+    }
+    blurRgba(src.pixels, W, H, 5);
+    const t0 = Date.now();
+    const res = segmentFromSeed(src, { x: 200, y: 150 }, { tolerance: 34, edgeSensitivity: 55 });
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const ok = iou >= 0.85 && res.alpha[150 * W + 200] > 235 && res.alpha[10 * W + 10] < 15;
+    if (ok) {
+      console.log(`✓ 低对比度+模糊边缘主体 (${ms}ms) IoU=${iou.toFixed(3)}`);
+    } else {
+      failed++;
+      console.log(`✗ 低对比度+模糊边缘主体 IoU=${iou.toFixed(3)} coverage=${res.coverage.toFixed(3)} bg=${res.alpha[10 * W + 10]}`);
+    }
+  }
+
+  // 3) Isoluminant blurry colour boundary (same brightness L, different hue, blurred)
+  {
+    const W = 380;
+    const H = 280;
+    const src = makeCanvas(W, H);
+    for (let i = 0; i < W * H; i++) {
+      // muted rose, L ~ 61
+      src.pixels[i * 4] = 174;
+      src.pixels[i * 4 + 1] = 136;
+      src.pixels[i * 4 + 2] = 152;
+      src.pixels[i * 4 + 3] = 255;
+    }
+    const gt = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if ((x - 190) ** 2 + (y - 140) ** 2 <= 68 * 68) {
+          gt[y * W + x] = 1;
+          const i = (y * W + x) * 4;
+          // muted sage green, L ~ 62 (nearly identical brightness!)
+          src.pixels[i] = 122;
+          src.pixels[i + 1] = 162;
+          src.pixels[i + 2] = 134;
+        }
+      }
+    }
+    blurRgba(src.pixels, W, H, 5);
+    const t0 = Date.now();
+    const res = segmentFromSeed(src, { x: 190, y: 140 }, { tolerance: 34, edgeSensitivity: 55 });
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const ok = iou >= 0.88 && res.alpha[140 * W + 190] > 235 && res.alpha[10 * W + 10] < 15;
+    if (ok) {
+      console.log(`✓ 等亮度异色+模糊边界 (${ms}ms) IoU=${iou.toFixed(3)}`);
+    } else {
+      failed++;
+      console.log(`✗ 等亮度异色+模糊边界 IoU=${iou.toFixed(3)} coverage=${res.coverage.toFixed(3)} bg=${res.alpha[10 * W + 10]}`);
+    }
+  }
+
+  // 4) Blurry subject inside a screenshot that ALSO contains crisp high-contrast UI chrome
+  {
+    const W = 440;
+    const H = 320;
+    const src = makeCanvas(W, H);
+    for (let i = 0; i < W * H; i++) {
+      src.pixels[i * 4] = 238;
+      src.pixels[i * 4 + 1] = 238;
+      src.pixels[i * 4 + 2] = 242;
+      src.pixels[i * 4 + 3] = 255;
+    }
+    const gt = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if ((x - 240) ** 2 + (y - 180) ** 2 <= 68 * 68) {
+          gt[y * W + x] = 1;
+          const i = (y * W + x) * 4;
+          src.pixels[i] = 175;
+          src.pixels[i + 1] = 160;
+          src.pixels[i + 2] = 152;
+        }
+      }
+    }
+    blurRgba(src.pixels, W, H, 5);
+    // Paint crisp high-contrast UI toolbar stripes at top (creates huge sharp gradients)
+    for (let x = 10; x < 420; x += 12) {
+      solidRect(src.pixels, W, x, 8, 6, 18, [12, 12, 18]);
+    }
+    const t0 = Date.now();
+    const res = segmentFromSeed(src, { x: 240, y: 180 }, { tolerance: 34, edgeSensitivity: 55 });
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const ok = iou >= 0.85 && res.alpha[180 * W + 240] > 235 && res.alpha[50 * W + 50] < 15;
+    if (ok) {
+      console.log(`✓ 含锐利 UI 干扰的模糊主体 (${ms}ms) IoU=${iou.toFixed(3)}`);
+    } else {
+      failed++;
+      console.log(`✗ 含锐利 UI 干扰的模糊主体 IoU=${iou.toFixed(3)} coverage=${res.coverage.toFixed(3)} bg=${res.alpha[50 * W + 50]}`);
+    }
+  }
+
+  // 5) Multi-tone 3D-shaded subject with blurry outline (highlight + shadow + texture)
+  {
+    const W = 420;
+    const H = 320;
+    const src = makeCanvas(W, H);
+    for (let y = 0; y < H; y++) {
+      const v = 225 - Math.round((y / H) * 28);
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        src.pixels[i] = v;
+        src.pixels[i + 1] = v + 2;
+        src.pixels[i + 2] = v + 6;
+        src.pixels[i + 3] = 255;
+      }
+    }
+    const gt = new Uint8Array(W * H);
+    const cx = 210, cy = 160, R = 78;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const dx = (x - cx) / R;
+        const dy = (y - cy) / R;
+        const r2 = dx * dx + dy * dy;
+        if (r2 <= 1) {
+          gt[y * W + x] = 1;
+          const nz = Math.sqrt(Math.max(0, 1 - r2));
+          // Directional lighting: bright top-left highlight, dark bottom-right shadow
+          const light = Math.max(0.28, 0.55 - dx * 0.35 - dy * 0.35 + nz * 0.35);
+          const grain = (((x * 13 + y * 29) % 11) - 5) * 1.4;
+          const i = (y * W + x) * 4;
+          src.pixels[i] = Math.max(0, Math.min(255, Math.round(180 * light + grain)));
+          src.pixels[i + 1] = Math.max(0, Math.min(255, Math.round(92 * light + grain)));
+          src.pixels[i + 2] = Math.max(0, Math.min(255, Math.round(68 * light + grain)));
+        }
+      }
+    }
+    blurRgba(src.pixels, W, H, 4);
+    const t0 = Date.now();
+    const res = segmentFromSeed(src, { x: cx, y: cy }, { tolerance: 34, edgeSensitivity: 55 });
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const ok = iou >= 0.85 && res.alpha[cy * W + cx] > 235 && res.alpha[10 * W + 10] < 15;
+    if (ok) {
+      console.log(`✓ 多明暗立体纹理+模糊轮廓主体 (${ms}ms) IoU=${iou.toFixed(3)}`);
+    } else {
+      failed++;
+      console.log(`✗ 多明暗立体纹理+模糊轮廓主体 IoU=${iou.toFixed(3)} coverage=${res.coverage.toFixed(3)}`);
+    }
+  }
+
+  // 6) Clicking the backdrop around a blurry-edged subject (invert path + guided matting)
+  {
+    const W = 400;
+    const H = 300;
+    const src = makeCanvas(W, H);
+    for (let y = 0; y < H; y++) {
+      const v = 232 - Math.round((y / H) * 32);
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        src.pixels[i] = v;
+        src.pixels[i + 1] = v;
+        src.pixels[i + 2] = v + 5;
+        src.pixels[i + 3] = 255;
+      }
+    }
+    const gt = new Uint8Array(W * H);
+    for (let y = 85; y < 215; y++) {
+      for (let x = 135; x < 265; x++) {
+        gt[y * W + x] = 1;
+        const i = (y * W + x) * 4;
+        src.pixels[i] = 95;
+        src.pixels[i + 1] = 80;
+        src.pixels[i + 2] = 72;
+      }
+    }
+    blurRgba(src.pixels, W, H, 5);
+    const t0 = Date.now();
+    const res = segmentFromSeed(src, { x: 25, y: 20 }, { tolerance: 34, edgeSensitivity: 55 });
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const ok = iou >= 0.90 && res.alpha[150 * W + 200] > 240 && res.alpha[20 * W + 25] < 15;
+    if (ok) {
+      console.log(`✓ 渐变背景点选反选模糊边缘产品 (${ms}ms) IoU=${iou.toFixed(3)}`);
+    } else {
+      failed++;
+      console.log(`✗ 渐变背景点选反选模糊边缘产品 IoU=${iou.toFixed(3)} coverage=${res.coverage.toFixed(3)}`);
+    }
+  }
+
+  // 7) removeBackground on a heavily blurred-edge subject
+  {
+    const W = 360;
+    const H = 260;
+    const src = makeCanvas(W, H);
+    for (let i = 0; i < W * H; i++) {
+      src.pixels[i * 4] = 240;
+      src.pixels[i * 4 + 1] = 242;
+      src.pixels[i * 4 + 2] = 246;
+      src.pixels[i * 4 + 3] = 255;
+    }
+    const gt = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if ((x - 180) ** 2 + (y - 130) ** 2 <= 62 * 62) {
+          gt[y * W + x] = 1;
+          const i = (y * W + x) * 4;
+          src.pixels[i] = 185;
+          src.pixels[i + 1] = 92;
+          src.pixels[i + 2] = 74;
+        }
+      }
+    }
+    blurRgba(src.pixels, W, H, 5);
+    const t0 = Date.now();
+    const res = removeBackground(src, 30);
+    const ms = Date.now() - t0;
+    const iou = maskIoU(res.alpha, gt);
+    const ok = iou >= 0.90 && res.alpha[130 * W + 180] > 240 && res.alpha[8 * W + 8] < 15;
+    if (ok) {
+      console.log(`✓ 模糊边缘主体一键去背景 (${ms}ms) IoU=${iou.toFixed(3)}`);
+    } else {
+      failed++;
+      console.log(`✗ 模糊边缘主体一键去背景 IoU=${iou.toFixed(3)} coverage=${res.coverage.toFixed(3)}`);
     }
   }
 

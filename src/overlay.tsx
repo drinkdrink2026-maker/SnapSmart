@@ -2,13 +2,20 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import ReactDOM from "react-dom/client";
 import "./overlay.css";
 import {
-  CapturePayload,
+  CaptureMeta,
   cancelCapture,
   completeCapture,
+  completeRectCapture,
   getCapture,
+  getCaptureImage,
+  getCaptureMeta,
   getSettings,
+  isTauri,
   logMsg,
+  onOverlayClear,
+  onOverlayUpdate,
   overlayReady,
+  showOverlay,
 } from "./lib/tauri";
 import { ctx2d, makeCanvas } from "./lib/image";
 import { segmentFromSeed } from "./lib/smart";
@@ -32,6 +39,9 @@ interface SmartCfg {
   feather: number;
 }
 
+const LENS_SIZE = 108;
+const LENS_ZOOM = 7;
+
 function bboxOf(points: Pt[]): Rect {
   let minX = Infinity,
     minY = Infinity,
@@ -47,15 +57,34 @@ function bboxOf(points: Pt[]): Rect {
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
+/** Async canvas -> PNG data URL via toBlob so PNG encoding does not block paint. */
+function canvasToPngDataUrlAsync(c: HTMLCanvasElement): Promise<string> {
+  return new Promise((resolve) => {
+    if (typeof c.toBlob !== "function") {
+      resolve(c.toDataURL("image/png"));
+      return;
+    }
+    c.toBlob((blob) => {
+      if (!blob) {
+        resolve(c.toDataURL("image/png"));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : c.toDataURL("image/png"));
+      reader.readAsDataURL(blob);
+    }, "image/png");
+  });
+}
+
 function Overlay() {
-  const [payload, setPayload] = useState<CapturePayload | null>(null);
-  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const [meta, setMeta] = useState<CaptureMeta | null>(null);
+  const [shotUrl, setShotUrl] = useState<string>("");
+  const [imgReady, setImgReady] = useState(false);
   const [mode, setMode] = useState<Mode>("rect");
   const [rect, setRect] = useState<Rect | null>(null);
   const [lasso, setLasso] = useState<Pt[]>([]);
   const [poly, setPoly] = useState<Pt[]>([]);
   const [drawing, setDrawing] = useState(false);
-  const [cursor, setCursor] = useState<Pt | null>(null);
   const [busy, setBusy] = useState<DictKey | null>(null);
   const [vw, setVw] = useState(window.innerWidth);
   const [vh, setVh] = useState(window.innerHeight);
@@ -64,44 +93,155 @@ function Overlay() {
 
   const t = useMemo(() => makeT(lang), [lang]);
 
+  const imgElRef = useRef<HTMLImageElement | null>(null);
   const startRef = useRef<Pt>([0, 0]);
-  // Mirror of the state the pointer handlers need at pointer-up time; React
-  // has not re-rendered yet when the last move's update is still queued.
   const rectRef = useRef<Rect | null>(null);
   const lassoRef = useRef<Pt[]>([]);
-  const lensRef = useRef<HTMLCanvasElement>(null);
+  const loadedIdRef = useRef<number>(0);
+  const blobUrlRef = useRef<string>("");
 
-  /* ------------------------------------------------------------- bootstrap */
-  useEffect(() => {
-    overlayReady();
-    logMsg(`overlay mounted, window ${window.innerWidth}x${window.innerHeight}`);
-    // Language + selection tuning live in the main window's settings; the
-    // overlay is a separate document so it has to read them itself.
+  // Magnifier DOM refs — updated inside requestAnimationFrame so pointermove
+  // never triggers a React re-render of the full-screen overlay.
+  const lensWrapRef = useRef<HTMLDivElement | null>(null);
+  const lensCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coordRef = useRef<HTMLDivElement | null>(null);
+  const lensInitRef = useRef(false);
+  const cursorRef = useRef<Pt | null>(null);
+  const rafRef = useRef<number>(0);
+  const vwRef = useRef(vw);
+  const vhRef = useRef(vh);
+  vwRef.current = vw;
+  vhRef.current = vh;
+
+  const refreshSettings = useCallback(() => {
     getSettings()
       .then((s) => {
         setLang(s.lang === "en" ? "en" : "zh");
         setCfg({ tolerance: s.smart_tolerance, edge: s.smart_edge, feather: s.smart_feather });
       })
       .catch(() => {});
-    getCapture().then((p) => {
-      if (!p) {
-        logMsg("overlay: get_capture returned null -> cancel");
-        cancelCapture();
-        return;
-      }
-      logMsg(
-        `overlay: got capture ${p.width}x${p.height} scale=${p.scale} mode=${p.mode} blank=${p.blank}`
-      );
-      setPayload(p);
-      const im = new Image();
-      im.onload = () => {
-        logMsg(`overlay: image decoded ${im.naturalWidth}x${im.naturalHeight}`);
-        setImg(im);
-      };
-      im.onerror = () => logMsg("overlay: image decode FAILED");
-      im.src = p.data_url;
-    });
   }, []);
+
+  const clearState = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    cursorRef.current = null;
+    if (lensWrapRef.current) lensWrapRef.current.style.display = "none";
+    rectRef.current = null;
+    lassoRef.current = [];
+    setRect(null);
+    setLasso([]);
+    setPoly([]);
+    setDrawing(false);
+    setBusy(null);
+    setMode("rect");
+    setImgReady(false);
+    setMeta(null);
+    setShotUrl("");
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = "";
+    }
+  }, []);
+
+  const loadCapture = useCallback(
+    async (m: CaptureMeta) => {
+      if (loadedIdRef.current === m.id) return;
+      loadedIdRef.current = m.id;
+      const t0 = performance.now();
+
+      // Reset any leftover state from a previous capture immediately.
+      rectRef.current = null;
+      lassoRef.current = [];
+      cursorRef.current = null;
+      if (lensWrapRef.current) lensWrapRef.current.style.display = "none";
+      setRect(null);
+      setLasso([]);
+      setPoly([]);
+      setDrawing(false);
+      setBusy(null);
+      setMode("rect");
+      setImgReady(false);
+      setVw(window.innerWidth);
+      setVh(window.innerHeight);
+
+      refreshSettings();
+
+      try {
+        const buf = await getCaptureImage();
+        if (loadedIdRef.current !== m.id) return;
+        const blob = new Blob([buf], { type: m.mime || "image/bmp" });
+        const nextUrl = URL.createObjectURL(blob);
+        const prevUrl = blobUrlRef.current;
+        blobUrlRef.current = nextUrl;
+
+        setMeta(m);
+        setShotUrl(nextUrl);
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+
+        logMsg(
+          `overlay: fetched binary ${m.width}x${m.height} (${m.mime}, ${buf.byteLength}B) in ${Math.round(
+            performance.now() - t0
+          )}ms`
+        );
+      } catch (e) {
+        logMsg(`overlay: get_capture_image FAILED: ${String(e)}`);
+        cancelCapture();
+      }
+    },
+    [refreshSettings]
+  );
+
+  /* ------------------------------------------------------------- bootstrap */
+  useEffect(() => {
+    overlayReady();
+    refreshSettings();
+    logMsg(`overlay mounted, window ${window.innerWidth}x${window.innerHeight}`);
+
+    if (!isTauri) {
+      getCapture().then((p) => {
+        if (!p) return;
+        setMeta({
+          id: 1,
+          width: p.width,
+          height: p.height,
+          scale: p.scale,
+          mode: p.mode,
+          monitor: p.monitor,
+          blank: p.blank,
+          mime: "image/png",
+        });
+        setShotUrl(p.data_url);
+      });
+      return;
+    }
+
+    let unUpdate: (() => void) | undefined;
+    let unClear: (() => void) | undefined;
+    onOverlayUpdate((m) => {
+      void loadCapture(m);
+    }).then((u) => (unUpdate = u));
+    onOverlayClear(() => {
+      clearState();
+    }).then((u) => (unClear = u));
+
+    // If a capture was already dispatched while this webview was still booting,
+    // pick it up immediately; otherwise stay quietly hidden (pre-warmed).
+    getCaptureMeta().then((m) => {
+      if (m) void loadCapture(m);
+    });
+
+    return () => {
+      unUpdate?.();
+      unClear?.();
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = "";
+      }
+    };
+  }, [clearState, loadCapture, refreshSettings]);
 
   useEffect(() => {
     const onResize = () => {
@@ -112,47 +252,95 @@ function Overlay() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  const handleImageLoaded = useCallback(() => {
+    setImgReady(true);
+    setVw(window.innerWidth);
+    setVh(window.innerHeight);
+    const id = meta?.id;
+    if (id && isTauri) {
+      // Wait one paint frame so the frozen screenshot is composited before the
+      // window becomes visible — eliminates the black-screen flash completely.
+      requestAnimationFrame(() => {
+        showOverlay(id);
+      });
+    }
+  }, [meta?.id]);
+
   /** css px -> image px */
-  const k = img ? img.naturalWidth / Math.max(1, vw) : 1;
+  const k = useMemo(() => {
+    const natW = imgElRef.current?.naturalWidth || meta?.width || vw;
+    return natW / Math.max(1, vw);
+  }, [imgReady, meta?.width, vw]);
+
+  const kRef = useRef(k);
+  kRef.current = k;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
 
   /* ------------------------------------------------------------ magnifier */
-  const drawLens = useCallback(
-    (p: Pt) => {
-      const canvas = lensRef.current;
-      if (!canvas || !img) return;
-      const size = 108;
-      const zoom = 7;
-      const dpr = window.devicePixelRatio || 1;
-      canvas.width = size * dpr;
-      canvas.height = size * dpr;
-      const ctx = ctx2d(canvas);
-      ctx.scale(dpr, dpr);
-      ctx.imageSmoothingEnabled = false;
-      ctx.fillStyle = "#0b1220";
-      ctx.fillRect(0, 0, size, size);
-      const srcW = size / zoom;
-      const sx = p[0] * k - srcW / 2;
-      const sy = p[1] * k - srcW / 2;
-      ctx.drawImage(img, sx, sy, srcW, srcW, 0, 0, size, size);
+  const paintLensNow = useCallback(() => {
+    rafRef.current = 0;
+    const p = cursorRef.current;
+    const wrap = lensWrapRef.current;
+    const canvas = lensCanvasRef.current;
+    const img = imgElRef.current;
+    if (!p || !wrap || !canvas || !img || !img.complete || !img.naturalWidth || busyRef.current) {
+      if (wrap) wrap.style.display = "none";
+      return;
+    }
 
-      // crosshair
-      ctx.strokeStyle = "rgba(255,255,255,0.55)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(size / 2, 0);
-      ctx.lineTo(size / 2, size);
-      ctx.moveTo(0, size / 2);
-      ctx.lineTo(size, size / 2);
-      ctx.stroke();
-      ctx.strokeStyle = "#2f6bff";
-      ctx.strokeRect(size / 2 - 2, size / 2 - 2, 4, 4);
-    },
-    [img, k]
-  );
+    const dpr = window.devicePixelRatio || 1;
+    const targetPx = Math.round(LENS_SIZE * dpr);
+    if (!lensInitRef.current || canvas.width !== targetPx || canvas.height !== targetPx) {
+      canvas.width = targetPx;
+      canvas.height = targetPx;
+      lensInitRef.current = true;
+    }
+
+    const lx = Math.min(vwRef.current - 120, p[0] + 18);
+    const ly = Math.min(vhRef.current - 150, p[1] + 18);
+    wrap.style.display = "block";
+    wrap.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
+
+    const kk = kRef.current;
+    if (coordRef.current) {
+      coordRef.current.textContent = `${Math.round(p[0] * kk)}, ${Math.round(p[1] * kk)}`;
+    }
+
+    const ctx = ctx2d(canvas);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#0b1220";
+    ctx.fillRect(0, 0, LENS_SIZE, LENS_SIZE);
+    const srcW = LENS_SIZE / LENS_ZOOM;
+    const sx = p[0] * kk - srcW / 2;
+    const sy = p[1] * kk - srcW / 2;
+    ctx.drawImage(img, sx, sy, srcW, srcW, 0, 0, LENS_SIZE, LENS_SIZE);
+
+    // crosshair
+    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(LENS_SIZE / 2, 0);
+    ctx.lineTo(LENS_SIZE / 2, LENS_SIZE);
+    ctx.moveTo(0, LENS_SIZE / 2);
+    ctx.lineTo(LENS_SIZE, LENS_SIZE / 2);
+    ctx.stroke();
+    ctx.strokeStyle = "#2f6bff";
+    ctx.strokeRect(LENS_SIZE / 2 - 2, LENS_SIZE / 2 - 2, 4, 4);
+  }, []);
+
+  const scheduleLens = useCallback(() => {
+    if (!rafRef.current) {
+      rafRef.current = requestAnimationFrame(paintLensNow);
+    }
+  }, [paintLensNow]);
 
   useEffect(() => {
-    if (cursor) drawLens(cursor);
-  }, [cursor, drawLens]);
+    if (busy && lensWrapRef.current) {
+      lensWrapRef.current.style.display = "none";
+    }
+  }, [busy]);
 
   /* ------------------------------------------------------------ selection */
   const currentRect = useMemo<Rect | null>(() => {
@@ -163,7 +351,7 @@ function Overlay() {
   }, [mode, rect, lasso, poly]);
 
   const onPointerDown = (e: React.PointerEvent) => {
-    if (busy) return;
+    if (busy || !imgReady) return;
     const p: Pt = [e.clientX, e.clientY];
     (e.target as Element).setPointerCapture?.(e.pointerId);
 
@@ -174,7 +362,6 @@ function Overlay() {
       return;
     }
     if (mode === "polygon") {
-      // First click starts the shape, second click closes it and exports.
       if (!poly.length) {
         setPoly([p]);
         return;
@@ -196,7 +383,8 @@ function Overlay() {
 
   const onPointerMove = (e: React.PointerEvent) => {
     const p: Pt = [e.clientX, e.clientY];
-    setCursor(p);
+    cursorRef.current = p;
+    scheduleLens();
     if (!drawing) return;
     if (mode === "lasso") {
       setLasso((prev) => {
@@ -225,38 +413,41 @@ function Overlay() {
     const wasDrawing = drawing;
     setDrawing(false);
     if (!wasDrawing) return;
-    // `rect` and `lasso` in this closure are one render behind — the last
-    // pointermove queued its state update and React has not re-rendered yet.
-    // Read the freshest values through refs so the auto-export uses the shape
-    // the user actually drew.
     const r = rectRef.current;
     const ls = lassoRef.current;
     if (mode === "rect" && r && r.w >= 8 && r.h >= 8) void exportRegionWith(undefined, r);
     if (mode === "lasso" && ls.length > 4) void exportRegionWith(ls, bboxOf(ls));
   };
 
-
   /**
-   * One-step selection: cut the region out of the *full-resolution* capture and
-   * hand it straight to the editor. No second lasso pass there, and the alpha
-   * mask is applied at native resolution instead of to the downscaled copy the
-   * preview uses, so edges stay sharp.
-   *
-   * `pts` is passed explicitly because state updates are async — the polygon
-   * closing click must export the shape it just appended, not the old one.
+   * One-step selection: for rectangles on desktop, Rust crops directly out of
+   * the lossless in-memory RGBA buffer (~1ms) so JS never blocks on PNG encode.
+   * For lasso/polygon, alpha masking runs at native resolution with async PNG.
    */
   const exportRegionWith = async (pts?: Pt[], bbArg?: Rect | null) => {
-    if (!img || mode === "smart") return;
+    const img = imgElRef.current;
+    if (!img || !img.naturalWidth || mode === "smart") return;
     const bb = bbArg ?? currentRect;
     if (!bb || bb.w < 4 || bb.h < 4) return;
 
+    const kk = kRef.current;
+    const px = Math.max(0, Math.round(bb.x * kk));
+    const py = Math.max(0, Math.round(bb.y * kk));
+    const pw = Math.max(1, Math.round(bb.w * kk));
+    const ph = Math.max(1, Math.round(bb.h * kk));
+
+    if (mode === "rect" && isTauri) {
+      setBusy("ov.building");
+      try {
+        await completeRectCapture(px, py, pw, ph, "rect");
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
+
     setBusy("ov.building");
     try {
-      const px = Math.round(bb.x * k);
-      const py = Math.round(bb.y * k);
-      const pw = Math.max(1, Math.round(bb.w * k));
-      const ph = Math.max(1, Math.round(bb.h * k));
-
       const out = makeCanvas(pw, ph);
       const octx = ctx2d(out);
       octx.drawImage(img, px, py, pw, ph, 0, 0, pw, ph);
@@ -266,7 +457,7 @@ function Overlay() {
         const mask = makeCanvas(pw, ph);
         const mctx = ctx2d(mask);
         mctx.translate(-px, -py);
-        mctx.scale(k, k);
+        mctx.scale(kk, kk);
         mctx.beginPath();
         shape.forEach((p, i) => (i ? mctx.lineTo(p[0], p[1]) : mctx.moveTo(p[0], p[1])));
         mctx.closePath();
@@ -281,7 +472,8 @@ function Overlay() {
         octx.putImageData(data, 0, 0);
       }
 
-      await completeCapture(out.toDataURL("image/png"), pw, ph, mode);
+      const dataUrl = await canvasToPngDataUrlAsync(out);
+      await completeCapture(dataUrl, pw, ph, mode);
     } finally {
       setBusy(null);
     }
@@ -290,18 +482,24 @@ function Overlay() {
   const exportRegion = async () => exportRegionWith();
 
   const runSmart = async (p: Pt) => {
-    if (!img) return;
+    const img = imgElRef.current;
+    if (!img || !img.naturalWidth) return;
     setBusy("ov.detecting");
-    // let the spinner paint before the (synchronous) segmentation blocks
-    await new Promise((r) => setTimeout(r, 30));
+    // let the spinner paint before segmentation runs
+    await new Promise((r) => setTimeout(r, 24));
     try {
+      const kk = kRef.current;
       const src = makeCanvas(img.naturalWidth, img.naturalHeight);
       ctx2d(src).drawImage(img, 0, 0);
-      const res = segmentFromSeed(src, { x: p[0] * k, y: p[1] * k }, {
-        tolerance: cfg.tolerance,
-        edgeSensitivity: cfg.edge,
-        feather: cfg.feather,
-      });
+      const res = segmentFromSeed(
+        src,
+        { x: p[0] * kk, y: p[1] * kk },
+        {
+          tolerance: cfg.tolerance,
+          edgeSensitivity: cfg.edge,
+          feather: cfg.feather,
+        }
+      );
       if (res.coverage < 0.004 || res.quality === "weak") {
         setBusy("ov.noSubject");
         setTimeout(() => setBusy(null), 1200);
@@ -320,7 +518,8 @@ function Overlay() {
         }
       }
       octx.putImageData(data, 0, 0);
-      await completeCapture(out.toDataURL("image/png"), b.w, b.h, "smart");
+      const dataUrl = await canvasToPngDataUrlAsync(out);
+      await completeCapture(dataUrl, b.w, b.h, "smart");
     } finally {
       setBusy(null);
     }
@@ -339,11 +538,10 @@ function Overlay() {
   /* ------------------------------------------------------------- keyboard */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!meta) return;
       if (e.key === "Escape") {
         cancelCapture();
       } else if (e.key === "Enter") {
-        // Selection is already committed on pointer-up; Enter now means
-        // "redo with the current shape" and is mostly useful for polygon.
         exportRegion();
       } else if (e.key === "1") resetSelection("rect");
       else if (e.key === "2") resetSelection("lasso");
@@ -355,7 +553,7 @@ function Overlay() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [mode, poly, rect, lasso, currentRect]);
+  }, [meta, mode, poly, rect, lasso, currentRect]);
 
   /* --------------------------------------------------------------- render */
   const dimPath = useMemo(() => {
@@ -391,14 +589,8 @@ function Overlay() {
           ? t("ov.hintPolygon")
           : t("ov.hintSmart");
 
-  if (!payload) {
-    return (
-      <div className="ov-root" style={{ background: "#000" }}>
-        <div className="ov-spin">
-          <IcLoader size={14} /> <span>{t("ov.reading")}</span>
-        </div>
-      </div>
-    );
+  if (!meta || !shotUrl) {
+    return <div className="ov-root" />;
   }
 
   const badge = currentRect;
@@ -413,17 +605,49 @@ function Overlay() {
         if (mode === "polygon" && poly.length > 2) exportRegion();
       }}
     >
-      <img className="ov-shot" src={payload.data_url} alt="" />
+      <img
+        ref={imgElRef}
+        className="ov-shot"
+        src={shotUrl}
+        alt=""
+        decoding="sync"
+        onLoad={handleImageLoaded}
+        onError={() => logMsg("overlay: image decode FAILED")}
+      />
 
       <svg className="ov-svg" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="none">
         <path className="ov-dim" d={dimPath} fillRule="evenodd" clipRule="evenodd" />
         {strokePath && <path className="ov-outline" d={strokePath} />}
         {mode === "rect" && rect && rect.w > 2 && (
           <>
-            <line className="ov-edge" x1={rect.x} y1={rect.y + rect.h / 3} x2={rect.x + rect.w} y2={rect.y + rect.h / 3} />
-            <line className="ov-edge" x1={rect.x} y1={rect.y + (rect.h * 2) / 3} x2={rect.x + rect.w} y2={rect.y + (rect.h * 2) / 3} />
-            <line className="ov-edge" x1={rect.x + rect.w / 3} y1={rect.y} x2={rect.x + rect.w / 3} y2={rect.y + rect.h} />
-            <line className="ov-edge" x1={rect.x + (rect.w * 2) / 3} y1={rect.y} x2={rect.x + (rect.w * 2) / 3} y2={rect.y + rect.h} />
+            <line
+              className="ov-edge"
+              x1={rect.x}
+              y1={rect.y + rect.h / 3}
+              x2={rect.x + rect.w}
+              y2={rect.y + rect.h / 3}
+            />
+            <line
+              className="ov-edge"
+              x1={rect.x}
+              y1={rect.y + (rect.h * 2) / 3}
+              x2={rect.x + rect.w}
+              y2={rect.y + (rect.h * 2) / 3}
+            />
+            <line
+              className="ov-edge"
+              x1={rect.x + rect.w / 3}
+              y1={rect.y}
+              x2={rect.x + rect.w / 3}
+              y2={rect.y + rect.h}
+            />
+            <line
+              className="ov-edge"
+              x1={rect.x + (rect.w * 2) / 3}
+              y1={rect.y}
+              x2={rect.x + (rect.w * 2) / 3}
+              y2={rect.y + rect.h}
+            />
           </>
         )}
       </svg>
@@ -447,20 +671,10 @@ function Overlay() {
         <span>{t("ov.cancel")}</span>
       </div>
 
-      {cursor && !busy && (
-        <div
-          className="ov-lens"
-          style={{
-            left: Math.min(vw - 120, cursor[0] + 18),
-            top: Math.min(vh - 150, cursor[1] + 18),
-          }}
-        >
-          <canvas ref={lensRef} />
-          <div className="ov-coord" style={{ left: 4, top: 112 }}>
-            {Math.round(cursor[0] * k)}, {Math.round(cursor[1] * k)}
-          </div>
-        </div>
-      )}
+      <div ref={lensWrapRef} className="ov-lens" style={{ display: "none" }}>
+        <canvas ref={lensCanvasRef} />
+        <div ref={coordRef} className="ov-coord" style={{ left: 4, top: 112 }} />
+      </div>
 
       {busy && (
         <div className="ov-spin">

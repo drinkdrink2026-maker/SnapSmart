@@ -103,10 +103,14 @@ export default function QuickAnalysisPopover({
     }
   }, [dataUrl, settings, t, lang]);
 
-  // New shot (or the popover being opened for the first time) → run again.
+  // New shot (or the popover being opened for the first time) → run again after
+  // a brief delay so the main editor canvas paints smoothly first.
   useEffect(() => {
     if (!open) return;
-    void run();
+    const timer = setTimeout(() => {
+      void run();
+    }, 180);
+    return () => clearTimeout(timer);
     // shotId is the identity of the capture; settings changes should not refire
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, shotId]);

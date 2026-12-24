@@ -15,6 +15,26 @@ export interface CapturePayload {
   blank: boolean;
 }
 
+export interface CaptureMeta {
+  id: number;
+  width: number;
+  height: number;
+  scale: number;
+  mode: string;
+  monitor: { x: number; y: number; w: number; h: number };
+  blank: boolean;
+  mime: string;
+}
+
+export interface CaptureReadyMeta {
+  width: number;
+  height: number;
+  mode: string;
+  binary?: boolean;
+  auto_copied?: boolean;
+  history_handled?: boolean;
+}
+
 export interface ShotResult {
   data_url: string;
   width: number;
@@ -214,10 +234,32 @@ export const captureDirect = (mode: string, delayMs = 0, windowIndex?: number) =
 
 export const getCapture = () => call<CapturePayload | null>("get_capture");
 
+export const getCaptureMeta = () => call<CaptureMeta | null>("get_capture_meta");
+
+export const getCaptureImage = (): Promise<ArrayBuffer> => {
+  if (!isTauri) return Promise.resolve(new ArrayBuffer(0));
+  return invoke<ArrayBuffer>("get_capture_image");
+};
+
+export const showOverlay = (id: number) => call<void>("show_overlay", { id }).catch(() => {});
+
+export const completeRectCapture = (
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  mode: string
+) => call<void>("complete_rect_capture", { x, y, w, h, mode });
+
 export const completeCapture = (dataUrl: string, width: number, height: number, mode: string) =>
   call<void>("complete_capture", { dataUrl, width, height, mode });
 
 export const takePendingCapture = () => call<string | null>("take_pending_capture");
+
+export const takePendingCaptureBytes = (): Promise<ArrayBuffer> => {
+  if (!isTauri) return Promise.resolve(new ArrayBuffer(0));
+  return invoke<ArrayBuffer>("take_pending_capture_bytes");
+};
 
 export const cancelCapture = () => call<void>("cancel_capture");
 
@@ -333,9 +375,24 @@ export function onPermissionDenied(cb: () => void): Promise<UnlistenFn> {
   return listen("capture://permission-denied", () => cb());
 }
 
-export function onCaptureReady(cb: (meta: any) => void): Promise<UnlistenFn> {
+export function onCaptureReady(cb: (meta: CaptureReadyMeta) => void): Promise<UnlistenFn> {
   if (!isTauri) return Promise.resolve(() => {});
-  return listen("capture://ready", (e) => cb(e.payload));
+  return listen<CaptureReadyMeta>("capture://ready", (e) => cb(e.payload));
+}
+
+export function onOverlayUpdate(cb: (meta: CaptureMeta) => void): Promise<UnlistenFn> {
+  if (!isTauri) return Promise.resolve(() => {});
+  return listen<CaptureMeta>("overlay://update", (e) => cb(e.payload));
+}
+
+export function onOverlayClear(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauri) return Promise.resolve(() => {});
+  return listen("overlay://clear", () => cb());
+}
+
+export function onHistoryAdded(cb: (item: HistoryItem) => void): Promise<UnlistenFn> {
+  if (!isTauri) return Promise.resolve(() => {});
+  return listen<HistoryItem>("history://added", (e) => cb(e.payload));
 }
 
 /** Fallback text OCR demo image for browser mode. */
