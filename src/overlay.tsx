@@ -256,15 +256,18 @@ function Overlay() {
     setImgReady(true);
     setVw(window.innerWidth);
     setVh(window.innerHeight);
-    const id = meta?.id;
+    const id = loadedIdRef.current;
+    const im = imgElRef.current;
+    logMsg(
+      `overlay: image loaded id=${id} ${im?.naturalWidth ?? 0}x${im?.naturalHeight ?? 0}`
+    );
     if (id && isTauri) {
-      // Wait one paint frame so the frozen screenshot is composited before the
-      // window becomes visible — eliminates the black-screen flash completely.
-      requestAnimationFrame(() => {
-        showOverlay(id);
-      });
+      // Do NOT wrap in requestAnimationFrame here: WKWebView / WebView2
+      // throttles rAF indefinitely while the window is hidden (`visible(false)`).
+      // `onLoad` with `decoding="sync"` already guarantees the frame is decoded.
+      showOverlay(id);
     }
-  }, [meta?.id]);
+  }, []);
 
   /** css px -> image px */
   const k = useMemo(() => {
